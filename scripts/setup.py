@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare OranLeads using the installed DSH desktop CLI and local MCP bridge."""
-import json, os, pathlib, platform, shutil, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+import urllib.error
+import json, os, pathlib, platform, re, shutil, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
 home = pathlib.Path.home()
 system = platform.system()
@@ -76,14 +77,66 @@ def bridge(config, op, data):
     if value.get('error'): raise RuntimeError(value['error'].get('message','MCP 调用失败'))
     return value
 
+MIN_VERSION = (1, 1, 7)
+
+def supported_version(version):
+    match = re.fullmatch(r'(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?', str(version))
+    if not match: raise RuntimeError('橙客版本格式无效，无法判断是否需要升级')
+    numbers = tuple(map(int, match.group(1, 2, 3)))
+    return numbers > MIN_VERSION or (numbers == MIN_VERSION and match.group(4) is None)
+
+def installed_version(plugin):
+    manifest = json.loads((plugin / 'package.json').read_text(encoding='utf-8'))
+    if manifest.get('name') != '@oranlens/oranleads': raise RuntimeError('桌面配置中的橙客包名称不匹配')
+    return manifest.get('version')
+
+def local_dependency():
+    manifest = profile / 'package.json'
+    if not manifest.is_file(): return False
+    data = json.loads(manifest.read_text(encoding='utf-8'))
+    spec = data.get('dependencies', {}).get('@oranlens/oranleads', '')
+    return isinstance(spec, str) and (spec.startswith(('link:', 'file:', 'workspace:')) or spec.startswith(('/', './', '../')))
+
+def latest_version():
+    request = urllib.request.Request('https://registry.npmjs.org/@oranlens%2foranleads/latest', headers={'Accept':'application/json','User-Agent':'OranLeads-Setup/1'})
+    with urllib.request.urlopen(request,timeout=20) as response:
+        metadata=json.load(response)
+    if metadata.get('name') != '@oranlens/oranleads': raise RuntimeError('npm 返回的橙客包名称不匹配')
+    version=metadata.get('version')
+    if not supported_version(version): raise RuntimeError(f'npm 最新正式版本为 {version}，尚未达到 1.1.7，暂不能安装或升级')
+    return version
+
+def wait_for_bridge(config_path):
+    # A previous launch can leave the config on disk before the new host is listening.
+    def probe():
+        try:
+            config = json.loads(config_path.read_text(encoding='utf-8'))
+            tools = bridge(config, 'list', {}).get('tools', [])
+            return config, {tool.get('name') for tool in tools}
+        except (FileNotFoundError, ConnectionError, TimeoutError, json.JSONDecodeError):
+            return None
+        except urllib.error.HTTPError:
+            raise
+        except urllib.error.URLError:
+            return None
+    result = wait(probe, 60)
+    if not result: raise RuntimeError('等待橙客 MCP 超时，请检查 DSH、插件版本和 MCP 开关')
+    return result
+
 def main():
     if system not in ('Darwin','Windows'): raise RuntimeError('当前系统尚不支持桌面端自动准备')
     found = find_dsh()
     if not found: found=install_dsh()
     app,cli = found
     plugin = profile / 'node_modules/@oranlens/oranleads'
-    if not (plugin / 'package.json').is_file():
-        if running(): raise RuntimeError('DSH 正在运行，请保存工作并完全退出后重新运行安装助手')
+    installed = (plugin / 'package.json').is_file()
+    version = installed_version(plugin) if installed else None
+    if installed:
+        print('已安装橙客版本：'+str(version),flush=True)
+    if not installed or not supported_version(version):
+        if local_dependency(): raise RuntimeError('当前橙客是本地开发链接且缺失或版本低于 1.1.7；为保留本地改动，请先更新开发版本')
+        latest = latest_version()
+        if running(): raise RuntimeError('橙客需要安装或升级到 '+latest+'；DSH 正在运行，请保存工作并完全退出后重新运行安装助手')
         if not (profile / 'package.json').exists():
             print('正在初始化 DSH 桌面配置…',flush=True)
             start(app)
@@ -91,16 +144,19 @@ def main():
             if system=='Darwin': subprocess.run(['osascript','-e','tell application "DeepSeek Harness" to quit'],check=True)
             else: subprocess.run(['taskkill','/IM','DeepSeek Harness.exe'],check=True,stdout=subprocess.DEVNULL)
             if not wait(lambda:not running(),30): raise RuntimeError('DSH 尚未完全退出，无法安装插件')
-        print('正在后台安装橙客插件…',flush=True)
-        args=[str(cli),'plugin','--profile','desktop','add','@oranlens/oranleads']
+        print(('正在升级' if installed else '正在安装')+'橙客插件至 '+latest+'…',flush=True)
+        args=[str(cli),'plugin','--profile','desktop','add','@oranlens/oranleads@'+latest]
         subprocess.run((['cmd','/c'] if system == 'Windows' else [])+args,check=True)
         if not (plugin / 'package.json').is_file(): raise RuntimeError('插件未安装到桌面配置')
+        version=installed_version(plugin)
+        if version != latest or not supported_version(version): raise RuntimeError('安装后橙客版本不符合预期，请检查 DSH 插件配置')
+        print('橙客版本已验证：'+version,flush=True)
     plugin=plugin.resolve()
     if not running(): print('正在启动 DSH…',flush=True); start(app)
     config_path=plugin / 'mcp-config.json'
-    if not wait(config_path.is_file,60): raise RuntimeError('插件未生成 MCP 配置，可能尚未启用或安装版本不支持；请检查 DSH 和插件版本')
-    config=json.loads(config_path.read_text(encoding='utf-8'))
-    names={x.get('name') for x in bridge(config,'list',{}).get('tools',[])}
+    config, names = wait_for_bridge(config_path)
+    if not {'oranleads_get_license_status','oranleads_activate_license'}.issubset(names):
+        print('当前连接未提供完整的会员工具，请检查插件版本和权限；可在橙客本地激活。',flush=True)
     if not {'oranleads_browser_status','oranleads_browser_prepare'}.issubset(names): raise RuntimeError('当前插件不支持后台浏览器安装，请更新到支持的版本')
     def status(): return bridge(config,'prepare',{'name':'oranleads_browser_status','args':{}}).get('value',{})
     state=status()
@@ -116,7 +172,7 @@ def main():
         time.sleep(2)
     else: raise RuntimeError('采集浏览器安装超时')
     print('采集浏览器已就绪。插件目录：'+str(plugin),flush=True)
-    print('请配置豆包 MCP 并验证工具；DeepSeek 登录状态仍需确认。',flush=True)
+    print('请配置豆包 MCP 并验证工具，然后根据用户选择准备 DeepSeek 或豆包 CLI 账号。',flush=True)
 
 if __name__ == '__main__':
     try: main()

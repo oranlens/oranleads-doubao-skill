@@ -6,9 +6,13 @@
 
 将本仓库作为一个 Skill 安装到豆包客户端，或将仓库目录复制到客户端的 Skill 目录，然后在支持本地电脑和 MCP 的会话中使用。具体安装入口以所用豆包客户端版本为准。
 
-首次使用时，Skill 会按 [环境准备说明](references/environment-setup.md) 检查 DeepSeek Harness、橙客插件、采集浏览器和 MCP 连接。安装助手需要 Python 3，支持 macOS Apple 芯片和 Windows x64；它会下载和运行软件。DeepSeek 账号登录、系统权限以及豆包 MCP 配置可能需要用户完成。
+首次使用时，Skill 会按 [环境准备说明](references/environment-setup.md) 检查 DeepSeek Harness、橙客插件（最低版本 1.1.7）、采集浏览器和 MCP 连接；低版本会尝试升级到 npm 最新正式版。安装助手需要 Python 3，支持 macOS Apple 芯片和 Windows x64；它会下载和运行软件。用户可选择 DeepSeek 或豆包账号作为橙客业务模型；对应账号登录、系统权限以及豆包 MCP 配置可能需要用户完成。
 
 安装助手依赖橙客插件支持自动生成 `mcp-config.json` 和浏览器准备 MCP 工具。如果 npm 发布版本尚不支持这些功能，助手会说明未完成，需要升级到支持的版本；安装完成不代表平台账号、DeepSeek 模型和 MCP 已经全部连通。
+
+## 会员激活
+
+需要橙客连接提供 `oranleads_get_license_status` 和 `oranleads_activate_license`。遇到试用或会员到期时，豆包可提供商城链接。购买后可在橙客本地输入授权码，也可在豆包中明确要求激活本机并发送完整授权码。聊天记录可能保留授权码，请勿在共享会话发送。激活后仅继续仍获授权且尚未执行的请求。旧版或权限不足时使用本地激活。
 
 ## 文件
 
