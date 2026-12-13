@@ -7,6 +7,8 @@
 用法：
   python3 scripts/call.py --list
   python3 scripts/call.py <tool_name> '<json-args>'
+  python3 scripts/call.py <tool_name> --args-file args.json [--request-id <uuid>]
+  python3 scripts/call.py <tool_name> --stdin [--request-id <uuid>]
 """
 
 import glob
@@ -15,6 +17,13 @@ import os
 import subprocess
 import sys
 import uuid
+
+for stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
 
 SERVER_KEY = "oranleads"
 
@@ -42,9 +51,53 @@ def find_config():
     )
 
 
+def parse_cli(argv):
+    tool = None
+    raw_args = None
+    args_file = None
+    use_stdin = False
+    request_id = None
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--list":
+            return {"list": True}
+        if tok == "--stdin":
+            use_stdin = True
+            i += 1
+        elif tok == "--args-file" and i + 1 < len(argv):
+            args_file = argv[i + 1]
+            i += 2
+        elif tok == "--request-id" and i + 1 < len(argv):
+            request_id = argv[i + 1]
+            i += 2
+        elif tool is None:
+            tool = tok
+            i += 1
+        elif raw_args is None:
+            raw_args = tok
+            i += 1
+        else:
+            raise SystemExit(f"未知参数：{tok}\n{__doc__}")
+    if not tool:
+        raise SystemExit(__doc__)
+    if args_file:
+        with open(args_file, encoding="utf-8-sig") as f:
+            args = json.load(f)
+    elif use_stdin:
+        text = sys.stdin.read().strip()
+        args = json.loads(text) if text else {}
+    elif raw_args is not None:
+        args = json.loads(raw_args)
+    else:
+        args = {}
+    return {"list": False, "tool": tool, "args": args, "request_id": request_id or str(uuid.uuid4())}
+
+
 def main():
     if len(sys.argv) < 2:
         raise SystemExit(__doc__)
+    parsed = parse_cli(sys.argv[1:])
 
     cfg_path = find_config()
     cfg = json.load(open(cfg_path, encoding="utf-8"))
@@ -57,6 +110,8 @@ def main():
         stderr=subprocess.DEVNULL,
         env={**os.environ, **(server.get("env") or {})},
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
     )
 
@@ -97,21 +152,19 @@ def main():
         wait_for(0)
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-        if sys.argv[1] == "--list":
+        if parsed["list"]:
             send({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
             result = wait_for(1)
             for tool in result.get("tools", []):
                 print(tool["name"], "|", (tool.get("description") or "").split("\n")[0][:80])
             return
 
-        tool = sys.argv[1]
-        args = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
         send(
             {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": {"name": tool, "arguments": args, "_meta": {"requestId": str(uuid.uuid4())}},
+                "params": {"name": parsed["tool"], "arguments": parsed["args"], "_meta": {"requestId": parsed["request_id"]}},
             }
         )
         result = wait_for(1)

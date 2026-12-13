@@ -29,6 +29,62 @@ def find_dsh():
                 if cli.is_file() and (app / 'DeepSeek Harness.exe').is_file(): return app, cli
     return None
 
+def find_curl():
+    return shutil.which('curl.exe' if system == 'Windows' else 'curl') or shutil.which('curl')
+
+def http_get_json(url, timeout=20):
+    curl = find_curl()
+    if curl:
+        result = subprocess.run(
+            [curl, '--fail', '--silent', '--show-error', '--location', '--retry', '3', '--retry-delay', '2',
+             '--connect-timeout', '15', '--max-time', str(timeout),
+             '-H', 'Accept: application/json', '-H', 'User-Agent: OranLeads-Setup/1', url],
+            capture_output=True, text=True, encoding='utf-8', errors='replace',
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return json.loads(result.stdout)
+    last_error = None
+    for attempt in range(3):
+        try:
+            request = urllib.request.Request(url, headers={'Accept':'application/json','User-Agent':'OranLeads-Setup/1'})
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.load(response)
+        except Exception as err:
+            last_error = err
+            if attempt < 2: time.sleep(2 * (attempt + 1))
+    raise last_error
+
+def download_file(url, target, expected_host=None):
+    curl = find_curl()
+    if curl:
+        result = subprocess.run(
+            [curl, '--fail', '--location', '--retry', '3', '--retry-delay', '2',
+             '--connect-timeout', '15', '-C', '-', '-w', '\n%{url_effective}', '-o', str(target), url],
+            capture_output=True, text=True, encoding='utf-8', errors='replace',
+        )
+        if result.returncode == 0 and target.is_file():
+            final_url = (result.stdout.strip().splitlines() or [url])[-1].strip()
+            if expected_host and urllib.parse.urlparse(final_url).hostname != expected_host:
+                target.unlink(missing_ok=True)
+                raise RuntimeError('下载地址跳转到非官方域名')
+            return
+        target.unlink(missing_ok=True)
+    last_error = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, timeout=120) as response, target.open('wb') as out:
+                if expected_host and urllib.parse.urlparse(response.geturl()).hostname != expected_host:
+                    raise RuntimeError('下载地址跳转到非官方域名')
+                shutil.copyfileobj(response, out)
+            return
+        except RuntimeError:
+            raise
+        except Exception as err:
+            last_error = err
+            target.unlink(missing_ok=True)
+            if attempt < 2: time.sleep(2 * (attempt + 1))
+    raise last_error
+
 def install_dsh():
     arch=platform.machine().lower()
     urls={'Darwin':'https://download.deepseek.com/desktop/dsh-latest-macos-arm64.dmg','Windows':'https://download.deepseek.com/desktop/dsh-latest-windows-x64.exe'}
@@ -37,9 +93,7 @@ def install_dsh():
     print('正在下载 DSH 官方安装包…',flush=True)
     with tempfile.TemporaryDirectory(prefix='oranleads-setup-') as temp:
         installer=pathlib.Path(temp) / ('dsh.dmg' if system=='Darwin' else 'dsh.exe')
-        with urllib.request.urlopen(urls[system],timeout=60) as response, installer.open('wb') as target:
-            if urllib.parse.urlparse(response.geturl()).hostname != 'download.deepseek.com': raise RuntimeError('下载地址跳转到非官方域名')
-            shutil.copyfileobj(response,target)
+        download_file(urls[system], installer, expected_host='download.deepseek.com')
         if system=='Darwin':
             mount=pathlib.Path(temp)/'mount'; mount.mkdir()
             subprocess.run(['/usr/bin/hdiutil','attach',str(installer),'-nobrowse','-readonly','-mountpoint',str(mount)],check=True,stdout=subprocess.DEVNULL)
@@ -98,9 +152,7 @@ def local_dependency():
     return isinstance(spec, str) and (spec.startswith(('link:', 'file:', 'workspace:')) or spec.startswith(('/', './', '../')))
 
 def latest_version():
-    request = urllib.request.Request('https://registry.npmjs.org/@oranlens%2foranleads/latest', headers={'Accept':'application/json','User-Agent':'OranLeads-Setup/1'})
-    with urllib.request.urlopen(request,timeout=20) as response:
-        metadata=json.load(response)
+    metadata = http_get_json('https://registry.npmjs.org/@oranlens%2foranleads/latest', timeout=20)
     if metadata.get('name') != '@oranlens/oranleads': raise RuntimeError('npm 返回的橙客包名称不匹配')
     version=metadata.get('version')
     if not supported_version(version): raise RuntimeError(f'npm 最新正式版本为 {version}，尚未达到 1.1.7，暂不能安装或升级')
